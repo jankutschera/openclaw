@@ -23,10 +23,18 @@ if (mode !== "lint" && mode !== "format") {
 const lintExts = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]);
 const formatExts = new Set([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".md", ".mdx"]);
 
+// Directories whose files should be excluded from type-aware linting
+// (e.g. browser extension assets that live outside any tsconfig).
+const lintExcludePrefixes = ["assets/"];
+
 const shouldSelect = (filePath) => {
   const ext = path.extname(filePath).toLowerCase();
   if (mode === "lint") {
-    return lintExts.has(ext);
+    if (!lintExts.has(ext)) {
+      return false;
+    }
+    const normalized = filePath.replace(/\\/g, "/");
+    return !lintExcludePrefixes.some((p) => normalized.startsWith(p));
   }
   return formatExts.has(ext);
 };
