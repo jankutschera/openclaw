@@ -1,4 +1,4 @@
-import { buildRelayWsUrl, isRetryableReconnectError, reconnectDelayMs } from './background-utils.js'
+import { buildRelayWsUrl, deriveRelayToken, isRetryableReconnectError, reconnectDelayMs } from './background-utils.js'
 
 const DEFAULT_PORT = 18792
 
@@ -128,7 +128,7 @@ async function ensureRelayConnection() {
     const port = await getRelayPort()
     const gatewayToken = await getGatewayToken()
     const httpBase = `http://127.0.0.1:${port}`
-    const wsUrl = buildRelayWsUrl(port, gatewayToken)
+    const wsUrl = await buildRelayWsUrl(port, gatewayToken)
 
     // Fast preflight: is the relay server up?
     try {
@@ -564,6 +564,8 @@ async function handleForwardCdpCommand(msg) {
     const url = typeof params?.url === 'string' ? params.url : 'about:blank'
     const tab = await chrome.tabs.create({ url, active: false })
     if (!tab.id) throw new Error('Failed to create tab')
+    // Mark immediately so onCreated auto-attach doesn't race.
+    tabs.set(tab.id, { state: 'connecting' })
     await new Promise((r) => setTimeout(r, 100))
     const attached = await attachTab(tab.id)
     return { targetId: attached.targetId }
@@ -642,6 +644,8 @@ function onDebuggerDetach(source, reason) {
 
   if (reason === 'target_closed') {
     const oldState = tabs.get(tabId)
+    // Immediately mark as reconnecting so CDP commands don't target this stale session.
+    tabs.set(tabId, { ...oldState, state: 'connecting' })
     setBadge(tabId, 'connecting')
     void chrome.action.setTitle({
       tabId,
@@ -666,7 +670,7 @@ function onDebuggerDetach(source, reason) {
         console.warn(`Failed to re-attach tab ${tabId} after navigation:`, err.message)
         void detachTab(tabId, reason)
       }
-    }, 500)
+    }, 800)
     return
   }
 
@@ -714,6 +718,43 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => void whenReady(
   }
   setBadge(addedTabId, 'on')
   void persistState()
+}))
+
+// Auto-attach new tabs when the relay is actively in use (at least one tab
+// already attached). This ensures Wicki can control tabs opened by navigation,
+// links (target=_blank), or shell `open` commands without manual re-attach.
+chrome.tabs.onCreated.addListener((tab) => void whenReady(async () => {
+  // Only auto-attach if relay is connected and we have at least one attached tab.
+  if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return
+  if (tabs.size === 0) return
+  if (!tab.id) return
+
+  // Already tracked (e.g. created by Target.createTarget).
+  if (tabs.has(tab.id)) return
+
+  // Skip chrome://, chrome-extension://, and about: pages.
+  const url = tab.pendingUrl || tab.url || ''
+  if (url.startsWith('chrome://') || url.startsWith('chrome-extension://') || url.startsWith('about:')) return
+
+  // Brief delay for the tab to initialise its renderer.
+  await new Promise((r) => setTimeout(r, 400))
+
+  // Re-check guards after the delay.
+  if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return
+  if (tabs.has(tab.id)) return
+  if (tabOperationLocks.has(tab.id)) return
+  tabOperationLocks.add(tab.id)
+
+  try {
+    await chrome.tabs.get(tab.id) // Verify tab still exists.
+    await attachTab(tab.id)
+    console.log(`Auto-attached new tab ${tab.id} (${url || 'no url'})`)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.warn(`Failed to auto-attach tab ${tab.id}:`, message)
+  } finally {
+    tabOperationLocks.delete(tab.id)
+  }
 }))
 
 // Register debugger listeners at module scope so detach/event handling works

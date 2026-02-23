@@ -1,4 +1,5 @@
 const DEFAULT_PORT = 18792
+const RELAY_TOKEN_CONTEXT = "openclaw-extension-relay-v1"
 
 function clampPort(value) {
   const n = Number.parseInt(String(value || ''), 10)
@@ -11,6 +12,21 @@ function updateRelayUrl(port) {
   const el = document.getElementById('relay-url')
   if (!el) return
   el.textContent = `http://127.0.0.1:${port}/`
+}
+
+async function deriveRelayToken(gatewayToken, port) {
+  const enc = new TextEncoder()
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(gatewayToken),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  )
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(`${RELAY_TOKEN_CONTEXT}:${port}`))
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
 }
 
 function relayHeaders(token) {
@@ -33,12 +49,13 @@ async function checkRelayReachable(port, token) {
     setStatus('error', 'Gateway token required. Save your gateway token to connect.')
     return
   }
+  const derived = await deriveRelayToken(trimmedToken, port)
   const ctrl = new AbortController()
   const t = setTimeout(() => ctrl.abort(), 1200)
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: relayHeaders(trimmedToken),
+      headers: relayHeaders(derived),
       signal: ctrl.signal,
     })
     if (res.status === 401) {
